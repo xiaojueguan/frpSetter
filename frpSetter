@@ -1,0 +1,989 @@
+#!/usr/bin/env bash
+# frpSetter — interactive Docker-based frp (frps/frpc) installer & manager.
+#
+# Single-file edition. The script is organised top-down into clearly
+# delineated sections so it stays readable even at this size:
+#
+#   1. Constants
+#   2. Logging
+#   3. Environment & prompt helpers
+#   4. Persistent state (settings.env)
+#   5. install / update / uninstall
+#   6. Interactive setup wizard (server / client)
+#   7. Service lifecycle (start / stop / status / logs / config) + docker run
+#   8. CLI dispatcher
+#
+# Layout at runtime (created by `install`):
+#   /opt/frpSetter/
+#     ├── data/{frps,frpc}/*.toml   generated config (ro-mounted)
+#     ├── state/settings.env        role / version / ports / token (chmod 600)
+#     └── logs/
+#   /usr/local/bin/frpSetter        symlink to this script
+#
+# Run `frpSetter help` for the list of commands.
+
+set -euo pipefail
+
+# ===========================================================================
+# 1. Constants
+# ===========================================================================
+
+readonly APP_NAME="frpSetter"
+readonly APP_VERSION="1.0.0"
+
+readonly APP_HOME="${FRP_SETTER_HOME:-/opt/frpSetter}"
+readonly DATA_DIR="$APP_HOME/data"
+readonly STATE_DIR="$APP_HOME/state"
+readonly LOG_DIR="$APP_HOME/logs"
+readonly STATE_FILE="$STATE_DIR/settings.env"
+readonly CLI_SYMLINK="/usr/local/bin/$APP_NAME"
+
+readonly DEFAULT_VERSION="latest"
+readonly SERVER_IMAGE_REPO="snowdreamtech/frps"
+readonly CLIENT_IMAGE_REPO="snowdreamtech/frpc"
+readonly SERVER_CONTAINER="frpSetter-frps"
+readonly CLIENT_CONTAINER="frpSetter-frpc"
+
+# Public Docker registry mirrors used as a fallback when a direct pull from
+# docker.io fails. Override per host with the FRP_IMAGE_MIRRORS env var, e.g.
+#   sudo FRP_IMAGE_MIRRORS="my.mirror.example docker.m.daocloud.io" frpSetter setup
+# Mirrors come and go; users can prepend their own private/Aliyun accelerator.
+readonly DEFAULT_IMAGE_MIRRORS=(
+  "docker.m.daocloud.io"
+  "docker.1ms.run"
+  "hub.geekery.cn"
+)
+
+# ===========================================================================
+# 2. Logging
+# ===========================================================================
+
+if [[ -t 1 ]]; then
+  readonly _C_RESET=$'\033[0m'
+  readonly _C_RED=$'\033[31m'
+  readonly _C_GREEN=$'\033[32m'
+  readonly _C_YELLOW=$'\033[33m'
+  readonly _C_BLUE=$'\033[34m'
+else
+  readonly _C_RESET="" _C_RED="" _C_GREEN="" _C_YELLOW="" _C_BLUE=""
+fi
+
+log_info()  { printf '%s[INFO]%s %s\n' "$_C_BLUE"   "$_C_RESET" "$*"; }
+log_ok()    { printf '%s[ OK ]%s %s\n' "$_C_GREEN"  "$_C_RESET" "$*"; }
+log_warn()  { printf '%s[WARN]%s %s\n' "$_C_YELLOW" "$_C_RESET" "$*" >&2; }
+log_error() { printf '%s[FAIL]%s %s\n' "$_C_RED"    "$_C_RESET" "$*" >&2; }
+die()       { log_error "$*"; exit 1; }
+
+# ===========================================================================
+# 3. Environment & prompt helpers
+# ===========================================================================
+
+require_root() {
+  if [[ $EUID -ne 0 ]]; then
+    die "This action requires root privileges. Try with sudo."
+  fi
+}
+
+require_cmd() {
+  command -v "$1" >/dev/null 2>&1 || die "Required command not found: $1"
+}
+
+require_docker() {
+  require_cmd docker
+  docker info >/dev/null 2>&1 \
+    || die "Cannot talk to the Docker daemon. Is it running and is your user in the 'docker' group?"
+}
+
+# Lowercase distro id (ubuntu, debian, rhel, rocky, fedora, ...) or 'unknown'.
+detect_os() {
+  if [[ -r /etc/os-release ]]; then
+    # shellcheck disable=SC1091
+    . /etc/os-release
+    echo "${ID:-unknown}"
+  else
+    echo "unknown"
+  fi
+}
+
+# prompt "Question" "default" -> echo answer (or default on empty input)
+prompt() {
+  local message="$1" default="${2:-}" reply
+  if [[ -n "$default" ]]; then
+    read -r -p "$message [$default]: " reply
+    echo "${reply:-$default}"
+  else
+    read -r -p "$message: " reply
+    echo "$reply"
+  fi
+}
+
+# confirm "Question?" "Y|N" -> exit 0 on yes
+confirm() {
+  local message="$1" default="${2:-N}" reply suffix
+  case "$default" in
+    [Yy]*) suffix="[Y/n]"; default="y" ;;
+    *)     suffix="[y/N]"; default="n" ;;
+  esac
+  read -r -p "$message $suffix " reply
+  reply="${reply:-$default}"
+  [[ "$reply" =~ ^[Yy] ]]
+}
+
+valid_port() {
+  [[ "$1" =~ ^[0-9]+$ ]] && (( $1 >= 1 && $1 <= 65535 ))
+}
+
+# Returns 0 if every whitespace-separated token is a valid port (or empty).
+validate_port_list() {
+  local p
+  for p in $1; do
+    valid_port "$p" || return 1
+  done
+  return 0
+}
+
+# Random URL-safe secret of N chars (default 32). Subshell isolates the
+# `head`/SIGPIPE issue from the script-wide `set -o pipefail`.
+generate_secret() {
+  local len="${1:-32}" out
+  out="$(set +o pipefail
+         LC_ALL=C tr -dc 'A-Za-z0-9' </dev/urandom 2>/dev/null | head -c "$len")"
+  echo "$out"
+}
+
+# ===========================================================================
+# 4. Persistent state — /opt/frpSetter/state/settings.env
+#
+# Lines are written as KEY='value' with embedded single quotes escaped, so
+# the file can safely be sourced and round-trips spaces and special chars.
+# ===========================================================================
+
+state_load() {
+  if [[ -f "$STATE_FILE" ]]; then
+    # shellcheck disable=SC1090
+    set -a; . "$STATE_FILE"; set +a
+  fi
+}
+
+state_set() {
+  local key="$1" value="$2"
+  install -d -m 0700 "$STATE_DIR"
+  [[ -f "$STATE_FILE" ]] || { : >"$STATE_FILE"; chmod 600 "$STATE_FILE"; }
+
+  local escaped="${value//\'/\'\\\'\'}"
+  local line="${key}='${escaped}'"
+
+  if grep -q "^${key}=" "$STATE_FILE" 2>/dev/null; then
+    sed -i "s|^${key}=.*|${line}|" "$STATE_FILE"
+  else
+    echo "$line" >>"$STATE_FILE"
+  fi
+  export "$key=$value"
+}
+
+state_reset() {
+  install -d -m 0700 "$STATE_DIR"
+  : >"$STATE_FILE"
+  chmod 600 "$STATE_FILE"
+}
+
+# image_for_role <server|client> <version>  -> repo:tag
+image_for_role() {
+  case "$1" in
+    server) echo "$SERVER_IMAGE_REPO:$2" ;;
+    client) echo "$CLIENT_IMAGE_REPO:$2" ;;
+    *) die "Unknown role: $1" ;;
+  esac
+}
+
+# config_path_for_role <server|client>  -> absolute toml path
+config_path_for_role() {
+  case "$1" in
+    server) echo "$DATA_DIR/frps/frps.toml" ;;
+    client) echo "$DATA_DIR/frpc/frpc.toml" ;;
+    *) die "Unknown role: $1" ;;
+  esac
+}
+
+container_for_role() {
+  case "$1" in
+    server) echo "$SERVER_CONTAINER" ;;
+    client) echo "$CLIENT_CONTAINER" ;;
+    *) die "Unknown role: $1" ;;
+  esac
+}
+
+ensure_role() {
+  [[ -n "${ROLE:-}" ]] || die "No role configured. Run '$APP_NAME setup'."
+}
+
+# ===========================================================================
+# 5. install / update / uninstall
+# ===========================================================================
+
+cmd_install() {
+  require_root
+  log_info "Installing $APP_NAME ..."
+  ensure_docker
+  install_dirs
+  install_cli
+  log_ok "$APP_NAME installed."
+  echo
+  log_info "Next step: run '$APP_NAME setup' to configure a server or client."
+}
+
+ensure_docker() {
+  if command -v docker >/dev/null 2>&1; then
+    log_ok "Docker already installed: $(docker --version 2>/dev/null || echo present)"
+    return
+  fi
+  log_warn "Docker is not installed."
+  if ! confirm "Install Docker now using the system package manager?" "Y"; then
+    die "Docker is required. Aborting."
+  fi
+  install_docker_for_os
+}
+
+install_docker_for_os() {
+  local os; os="$(detect_os)"
+  case "$os" in
+    ubuntu|debian)
+      log_info "Installing docker.io via apt ..."
+      apt-get update -y
+      apt-get install -y docker.io
+      ;;
+    rhel|centos|rocky|almalinux|fedora)
+      if command -v dnf >/dev/null 2>&1; then
+        log_info "Installing docker via dnf ..."
+        dnf install -y docker || dnf install -y podman-docker
+      else
+        log_info "Installing docker via yum ..."
+        yum install -y docker
+      fi
+      ;;
+    *)
+      die "Unsupported OS '$os' for automatic Docker install. Install Docker manually and re-run."
+      ;;
+  esac
+  systemctl enable --now docker 2>/dev/null || true
+  command -v docker >/dev/null 2>&1 || die "Docker installation failed."
+  log_ok "Docker installed."
+}
+
+install_dirs() {
+  install -d -m 0750 "$APP_HOME"
+  install -d -m 0750 "$DATA_DIR" "$DATA_DIR/frps" "$DATA_DIR/frpc"
+  install -d -m 0700 "$STATE_DIR"
+  install -d -m 0750 "$LOG_DIR"
+  log_ok "Prepared $APP_HOME (data, state, logs)"
+}
+
+install_cli() {
+  local source_path; source_path="$(readlink -f "${BASH_SOURCE[0]}")"
+  [[ -f "$source_path" ]] || die "Cannot locate this script's path."
+  chmod +x "$source_path"
+  ln -sf "$source_path" "$CLI_SYMLINK"
+  log_ok "CLI installed: $CLI_SYMLINK -> $source_path"
+}
+
+cmd_update() {
+  require_root
+  require_docker
+  state_load
+
+  local role="${ROLE:-}"
+  [[ -n "$role" ]] || die "No active role configured. Run '$APP_NAME setup' first."
+
+  local current_version="${VERSION:-$DEFAULT_VERSION}"
+  local new_version
+  new_version="$(prompt "Target frp version (e.g. 0.58.1, or 'latest')" "$current_version")"
+
+  local image; image="$(image_for_role "$role" "$new_version")"
+  pull_image "$image"
+
+  state_set VERSION "$new_version"
+  state_set IMAGE "$image"
+
+  if confirm "Recreate the running container with the new image?" "Y"; then
+    recreate_container_for_role "$role"
+  else
+    log_info "Image updated. Run '$APP_NAME restart' when you're ready."
+  fi
+  log_ok "Update complete."
+}
+
+cmd_uninstall() {
+  require_root
+  state_load
+
+  echo
+  log_warn "This will stop the frp container and remove the CLI."
+  if ! confirm "Continue?" "N"; then
+    log_info "Aborted."
+    return 0
+  fi
+
+  for c in "$SERVER_CONTAINER" "$CLIENT_CONTAINER"; do
+    if docker ps -a --format '{{.Names}}' 2>/dev/null | grep -qx "$c"; then
+      docker rm -f "$c" >/dev/null 2>&1 || true
+      log_ok "Removed container $c"
+    fi
+  done
+
+  if confirm "Also remove pulled frp Docker images?" "N"; then
+    docker rmi -f "$SERVER_IMAGE_REPO:${VERSION:-$DEFAULT_VERSION}" 2>/dev/null || true
+    docker rmi -f "$CLIENT_IMAGE_REPO:${VERSION:-$DEFAULT_VERSION}" 2>/dev/null || true
+    log_ok "Removed frp images (best effort)"
+  fi
+
+  if [[ -L "$CLI_SYMLINK" || -e "$CLI_SYMLINK" ]]; then
+    rm -f "$CLI_SYMLINK"
+    log_ok "Removed CLI symlink $CLI_SYMLINK"
+  fi
+
+  if confirm "Delete data directory $APP_HOME (your config and state will be lost)?" "N"; then
+    rm -rf "$APP_HOME"
+    log_ok "Removed $APP_HOME"
+  else
+    log_info "Kept $APP_HOME (re-install with '$APP_NAME install' to reuse it)."
+  fi
+
+  log_ok "$APP_NAME uninstalled."
+}
+
+# ===========================================================================
+# 6. Interactive setup wizard (server / client)
+#
+# Generates frps.toml or frpc.toml under $DATA_DIR, persists state, pulls
+# the chosen image and starts the container.
+# ===========================================================================
+
+cmd_setup() {
+  require_root
+  require_docker
+  [[ -d "$APP_HOME" ]] || die "$APP_NAME is not installed yet. Run '$APP_NAME install'."
+
+  state_load
+
+  cat <<EOF
+
+==========================================
+  $APP_NAME interactive setup
+==========================================
+
+  1) frp server (frps)  - run on a public host, accepts client connections
+  2) frp client (frpc)  - run on a private host, exposes local services
+
+EOF
+
+  local choice; choice="$(prompt "Select role" "${ROLE:-1}")"
+  case "$choice" in
+    1|server|s) setup_server ;;
+    2|client|c) setup_client ;;
+    *) die "Invalid choice: $choice" ;;
+  esac
+}
+
+# ----- server -----
+
+setup_server() {
+  log_info "Setting up frp server ..."
+
+  local version bind_port
+  local enable_dashboard="n" dashboard_port="" dashboard_user="" dashboard_pwd=""
+  local token extra_ports
+
+  version="$(prompt "frp version (image tag)" "${VERSION:-$DEFAULT_VERSION}")"
+
+  while true; do
+    bind_port="$(prompt "frps bind port (clients connect here)" "${BIND_PORT:-7000}")"
+    valid_port "$bind_port" && break
+    log_warn "Invalid port: $bind_port"
+  done
+
+  if confirm "Enable web dashboard?" "Y"; then
+    enable_dashboard="y"
+    while true; do
+      dashboard_port="$(prompt "Dashboard port" "${DASHBOARD_PORT:-7500}")"
+      valid_port "$dashboard_port" && break
+      log_warn "Invalid port: $dashboard_port"
+    done
+    dashboard_user="$(prompt "Dashboard user" "admin")"
+    dashboard_pwd="$(prompt "Dashboard password (empty = auto-generate)")"
+    [[ -z "$dashboard_pwd" ]] && dashboard_pwd="$(generate_secret 16)"
+  fi
+
+  token="$(prompt "Auth token shared with clients (empty = auto-generate)")"
+  [[ -z "$token" ]] && token="$(generate_secret 32)"
+
+  echo
+  log_info "Tunnels need their remote ports published on the host."
+  log_info "List the TCP/UDP ports your clients will request as 'remotePort'."
+  extra_ports="$(prompt "Extra ports to expose (space separated, empty = none)" "${EXTRA_PORTS:-}")"
+  validate_port_list "$extra_ports" || die "One or more extra ports are invalid."
+
+  write_server_config "$bind_port" "$dashboard_port" "$dashboard_user" "$dashboard_pwd" "$token"
+
+  state_reset
+  state_set ROLE           "server"
+  state_set VERSION        "$version"
+  state_set IMAGE          "$(image_for_role server "$version")"
+  state_set BIND_PORT      "$bind_port"
+  state_set DASHBOARD_PORT "$dashboard_port"
+  state_set EXTRA_PORTS    "$extra_ports"
+  state_set TOKEN          "$token"
+
+  pull_image "$IMAGE"
+  recreate_container_for_role server
+
+  echo
+  log_ok "Server is up. Connection details:"
+  echo "  bind port  : $bind_port (TCP+UDP)"
+  if [[ "$enable_dashboard" == "y" ]]; then
+    echo "  dashboard  : http://<this-host>:$dashboard_port  (user: $dashboard_user)"
+    echo "  dash pass  : $dashboard_pwd"
+  fi
+  echo "  auth token : $token"
+  echo
+  log_warn "Save the token somewhere safe — clients need it to connect."
+}
+
+write_server_config() {
+  local bind_port="$1" dashboard_port="$2" user="$3" pwd="$4" token="$5"
+  local cfg; cfg="$(config_path_for_role server)"
+  install -d -m 0750 "$(dirname "$cfg")"
+  {
+    echo "# Generated by $APP_NAME on $(date -u +%FT%TZ)"
+    echo "# Do not edit by hand unless you know what you are doing."
+    echo
+    echo "bindPort = $bind_port"
+    echo
+    echo "auth.method = \"token\""
+    echo "auth.token  = \"$token\""
+    if [[ -n "$dashboard_port" ]]; then
+      echo
+      echo "webServer.addr     = \"0.0.0.0\""
+      echo "webServer.port     = $dashboard_port"
+      echo "webServer.user     = \"$user\""
+      echo "webServer.password = \"$pwd\""
+    fi
+  } >"$cfg"
+  chmod 600 "$cfg"
+  log_ok "Wrote server config: $cfg"
+}
+
+# ----- client -----
+
+setup_client() {
+  log_info "Setting up frp client ..."
+
+  local version server_addr server_port token use_host_net
+  version="$(prompt "frp version (image tag)" "${VERSION:-$DEFAULT_VERSION}")"
+
+  while :; do
+    server_addr="$(prompt "Server address (frps host)" "${SERVER_ADDR:-}")"
+    [[ -n "$server_addr" ]] && break
+    log_warn "Server address is required."
+  done
+
+  while :; do
+    server_port="$(prompt "Server port" "${SERVER_PORT:-7000}")"
+    valid_port "$server_port" && break
+    log_warn "Invalid port: $server_port"
+  done
+
+  token="$(prompt "Auth token (must match server)" "${TOKEN:-}")"
+  [[ -n "$token" ]] || log_warn "No token entered — server with token auth will reject this client."
+
+  echo
+  log_info "Network mode for the client container:"
+  log_info "  host    = simple, container shares host network (recommended)"
+  log_info "  bridge  = isolated, host services reachable via host.docker.internal"
+  if confirm "Use host networking? (recommended for forwarding host services)" "Y"; then
+    use_host_net="yes"
+  else
+    use_host_net="no"
+  fi
+
+  echo
+  log_info "Add at least one proxy. Enter empty proxy name to finish."
+  local proxies=""
+  while true; do
+    local pname ptype local_ip local_port remote_port
+    pname="$(prompt "Proxy name (empty to finish)" "")"
+    [[ -z "$pname" ]] && break
+
+    ptype="$(prompt "Type (tcp/udp)" "tcp")"
+    case "$ptype" in tcp|udp) ;; *) log_warn "Type must be tcp or udp; skipping."; continue ;; esac
+
+    if [[ "$use_host_net" == "yes" ]]; then
+      local_ip="$(prompt "Local target IP" "127.0.0.1")"
+    else
+      local_ip="$(prompt "Local target IP (use host.docker.internal for host services)" "host.docker.internal")"
+    fi
+
+    local_port="$(prompt "Local target port")"
+    valid_port "$local_port" || { log_warn "Invalid port; skipping."; continue; }
+    remote_port="$(prompt "Remote port on server")"
+    valid_port "$remote_port" || { log_warn "Invalid port; skipping."; continue; }
+
+    proxies+=$'\n'
+    proxies+="[[proxies]]"$'\n'
+    proxies+="name       = \"$pname\""$'\n'
+    proxies+="type       = \"$ptype\""$'\n'
+    proxies+="localIP    = \"$local_ip\""$'\n'
+    proxies+="localPort  = $local_port"$'\n'
+    proxies+="remotePort = $remote_port"$'\n'
+  done
+
+  [[ -z "$proxies" ]] && log_warn "No proxies defined — client will start but won't forward anything."
+
+  write_client_config "$server_addr" "$server_port" "$token" "$proxies"
+
+  state_reset
+  state_set ROLE         "client"
+  state_set VERSION      "$version"
+  state_set IMAGE        "$(image_for_role client "$version")"
+  state_set SERVER_ADDR  "$server_addr"
+  state_set SERVER_PORT  "$server_port"
+  state_set TOKEN        "$token"
+  state_set USE_HOST_NET "$use_host_net"
+
+  pull_image "$IMAGE"
+  recreate_container_for_role client
+
+  echo
+  log_ok "Client is up."
+  log_info "Use '$APP_NAME logs' to follow output, '$APP_NAME status' to check the container."
+}
+
+write_client_config() {
+  local server_addr="$1" server_port="$2" token="$3" proxies="$4"
+  local cfg; cfg="$(config_path_for_role client)"
+  install -d -m 0750 "$(dirname "$cfg")"
+  {
+    echo "# Generated by $APP_NAME on $(date -u +%FT%TZ)"
+    echo "# Do not edit by hand unless you know what you are doing."
+    echo
+    echo "serverAddr = \"$server_addr\""
+    echo "serverPort = $server_port"
+    if [[ -n "$token" ]]; then
+      echo
+      echo "auth.method = \"token\""
+      echo "auth.token  = \"$token\""
+    fi
+    [[ -n "$proxies" ]] && printf '%s' "$proxies"
+  } >"$cfg"
+  chmod 600 "$cfg"
+  log_ok "Wrote client config: $cfg"
+}
+
+# pull_image <image_ref>
+#
+# Obtains the image with a graceful fallback chain so a host with no docker.io
+# connectivity (CN networks, restrictive egress firewalls, ...) can still
+# bring up frp:
+#
+#   1. Direct `docker pull` from docker.io. If the daemon has registry-mirrors
+#      configured in /etc/docker/daemon.json, the daemon transparently uses
+#      them — that single call therefore covers the "configure a daemon
+#      mirror" remediation.
+#   2. Loop over the mirror prefixes in $FRP_IMAGE_MIRRORS (or the built-in
+#      DEFAULT_IMAGE_MIRRORS list) and try `<mirror>/<image>`. On the first
+#      success, re-tag back to the canonical image name so the rest of the
+#      script (state, `docker run`, `update`) stays mirror-agnostic.
+#   3. If every pull fails but the image already exists locally (e.g. it was
+#      sideloaded with `docker save | docker load`), use it and warn that it
+#      was not refreshed.
+#   4. Otherwise die with a clear hint about how to override the mirror list.
+pull_image() {
+  local image="$1"
+
+  log_info "Pulling $image ..."
+  if docker pull "$image" >/dev/null 2>&1; then
+    log_ok "Image ready: $image"
+    return 0
+  fi
+  log_warn "Direct pull of $image failed — trying registry mirrors ..."
+
+  local -a mirrors
+  if [[ -n "${FRP_IMAGE_MIRRORS:-}" ]]; then
+    read -r -a mirrors <<<"$FRP_IMAGE_MIRRORS"
+  else
+    mirrors=("${DEFAULT_IMAGE_MIRRORS[@]}")
+  fi
+
+  local mirror mirror_ref
+  for mirror in "${mirrors[@]}"; do
+    # Tolerate users who include a scheme or trailing slash.
+    mirror="${mirror#http://}"
+    mirror="${mirror#https://}"
+    mirror="${mirror%/}"
+    [[ -z "$mirror" ]] && continue
+    mirror_ref="${mirror}/${image}"
+    log_info "  -> trying mirror: $mirror"
+    if docker pull "$mirror_ref" >/dev/null 2>&1; then
+      docker tag "$mirror_ref" "$image" >/dev/null
+      log_ok "Image ready via $mirror: $image"
+      return 0
+    fi
+  done
+
+  log_warn "All registry attempts failed — checking for a local copy ..."
+  if docker image inspect "$image" >/dev/null 2>&1; then
+    log_warn "Using existing local image (NOT refreshed): $image"
+    log_warn "Run '$APP_NAME update' from a connected host to pick up newer versions."
+    return 0
+  fi
+
+  die "Cannot obtain $image.
+  Tried: docker.io, mirrors: ${mirrors[*]:-<none>}
+  Fixes:
+    - configure /etc/docker/daemon.json registry-mirrors and restart docker
+    - or set FRP_IMAGE_MIRRORS=\"mirror1 mirror2\" and re-run
+    - or 'docker load' the image from another host and re-run"
+}
+
+# ===========================================================================
+# 7. Service lifecycle + hardened `docker run`
+#
+# All containers run with:
+#   --restart unless-stopped       crash recovery + reboot persistence
+#   --read-only --tmpfs /tmp       no persistent writable layer
+#   --cap-drop ALL                 drop every Linux capability ...
+#   --cap-add SETUID --cap-add SETGID
+#                                  ... then add back exactly the two the image's
+#                                  su-exec needs to drop from root to the 'frp'
+#                                  user at startup. Without these the entrypoint
+#                                  fails with: setgroups(0): Operation not permitted
+#   --security-opt no-new-privileges   defence-in-depth against priv escalation
+#   bind-mount of <role>.toml :ro  only the config file is exposed, read-only
+# ===========================================================================
+
+cmd_start() {
+  require_root; require_docker; state_load; ensure_role
+  recreate_container_for_role "$ROLE"
+}
+
+cmd_stop() {
+  require_root; require_docker; state_load; ensure_role
+  stop_container_for_role "$ROLE"
+}
+
+cmd_restart() { cmd_stop; cmd_start; }
+
+cmd_status() {
+  state_load; ensure_role
+  local c; c="$(container_for_role "$ROLE")"
+  if docker ps --format '{{.Names}}|{{.Status}}|{{.Image}}' | grep -q "^${c}|"; then
+    log_ok "$c is running"
+    docker ps --filter "name=^/${c}$" \
+      --format 'table {{.Names}}\t{{.Status}}\t{{.Image}}\t{{.Ports}}'
+  else
+    log_warn "$c is not running"
+    docker ps -a --filter "name=^/${c}$" \
+      --format 'table {{.Names}}\t{{.Status}}\t{{.Image}}' || true
+  fi
+}
+
+cmd_logs() {
+  state_load; ensure_role
+  local c; c="$(container_for_role "$ROLE")"
+  docker ps -a --format '{{.Names}}' | grep -qx "$c" \
+    || die "Container $c does not exist. Run '$APP_NAME setup' or '$APP_NAME start'."
+  docker logs --tail 200 -f "$c"
+}
+
+cmd_config() {
+  state_load; ensure_role
+  local cfg; cfg="$(config_path_for_role "$ROLE")"
+  echo "Config file: $cfg"
+  echo "----------------------------------------"
+  if [[ -f "$cfg" ]]; then
+    cat "$cfg"
+  else
+    log_warn "Config file does not exist yet. Run '$APP_NAME setup'."
+  fi
+}
+
+stop_container_for_role() {
+  local c; c="$(container_for_role "$1")"
+  if docker ps --format '{{.Names}}' | grep -qx "$c"; then
+    docker stop "$c" >/dev/null
+    log_ok "Stopped $c"
+  else
+    log_info "$c is already stopped"
+  fi
+}
+
+# Idempotent: removes any existing container then recreates it from state.
+recreate_container_for_role() {
+  state_load
+  case "$1" in
+    server) run_server_container ;;
+    client) run_client_container ;;
+    *) die "Unknown role: $1" ;;
+  esac
+}
+
+run_server_container() {
+  local image="${IMAGE:-$(image_for_role server "${VERSION:-$DEFAULT_VERSION}")}"
+  local cfg; cfg="$(config_path_for_role server)"
+  [[ -f "$cfg" ]] || die "Server config missing: $cfg. Run '$APP_NAME setup'."
+  [[ -n "${BIND_PORT:-}" ]] || die "BIND_PORT not set in state. Re-run '$APP_NAME setup'."
+
+  docker rm -f "$SERVER_CONTAINER" >/dev/null 2>&1 || true
+
+  local -a port_args=()
+  port_args+=( -p "${BIND_PORT}:${BIND_PORT}/tcp" )
+  port_args+=( -p "${BIND_PORT}:${BIND_PORT}/udp" )
+  [[ -n "${DASHBOARD_PORT:-}" ]] && port_args+=( -p "${DASHBOARD_PORT}:${DASHBOARD_PORT}/tcp" )
+  if [[ -n "${EXTRA_PORTS:-}" ]]; then
+    local p
+    for p in $EXTRA_PORTS; do
+      valid_port "$p" || { log_warn "Skipping invalid extra port: $p"; continue; }
+      port_args+=( -p "${p}:${p}/tcp" -p "${p}:${p}/udp" )
+    done
+  fi
+
+  log_info "Starting $SERVER_CONTAINER ($image) ..."
+  docker run -d \
+    --name "$SERVER_CONTAINER" \
+    --restart unless-stopped \
+    --read-only \
+    --tmpfs /tmp:rw,size=16m,mode=1777 \
+    --cap-drop ALL \
+    --cap-add SETUID \
+    --cap-add SETGID \
+    --security-opt no-new-privileges \
+    -v "$cfg:/etc/frp/frps.toml:ro" \
+    "${port_args[@]}" \
+    "$image" \
+    >/dev/null
+
+  log_ok "$SERVER_CONTAINER started"
+}
+
+run_client_container() {
+  local image="${IMAGE:-$(image_for_role client "${VERSION:-$DEFAULT_VERSION}")}"
+  local cfg; cfg="$(config_path_for_role client)"
+  [[ -f "$cfg" ]] || die "Client config missing: $cfg. Run '$APP_NAME setup'."
+
+  docker rm -f "$CLIENT_CONTAINER" >/dev/null 2>&1 || true
+
+  local -a net_args=()
+  if [[ "${USE_HOST_NET:-yes}" == "yes" ]]; then
+    net_args+=( --network host )
+  else
+    # Make the host reachable from the bridge network so frpc can forward
+    # host services using `localIP = "host.docker.internal"`.
+    net_args+=( --add-host "host.docker.internal:host-gateway" )
+  fi
+
+  log_info "Starting $CLIENT_CONTAINER ($image) ..."
+  docker run -d \
+    --name "$CLIENT_CONTAINER" \
+    --restart unless-stopped \
+    --read-only \
+    --tmpfs /tmp:rw,size=16m,mode=1777 \
+    --cap-drop ALL \
+    --cap-add SETUID \
+    --cap-add SETGID \
+    --security-opt no-new-privileges \
+    "${net_args[@]}" \
+    -v "$cfg:/etc/frp/frpc.toml:ro" \
+    "$image" \
+    >/dev/null
+
+  log_ok "$CLIENT_CONTAINER started"
+}
+
+# ===========================================================================
+# 8. Port management (server only)
+#
+# Lightweight add/remove/list for EXTRA_PORTS so users don't have to re-run
+# the full setup wizard just to expose a new tunnel port.
+# ===========================================================================
+
+cmd_port() {
+  local action="${1:-}"
+  shift || true
+  case "$action" in
+    add)    port_add "$@" ;;
+    remove) port_remove "$@" ;;
+    list)   port_list ;;
+    *)
+      cat <<EOF
+Usage: $APP_NAME port <action>
+
+  add <port> [port ...]      Expose additional tunnel ports and restart.
+  remove <port> [port ...]   Stop exposing tunnel ports and restart.
+  list                       Show currently exposed extra ports.
+EOF
+      [[ -z "$action" ]] || { log_error "Unknown port action: $action"; exit 2; }
+      ;;
+  esac
+}
+
+port_add() {
+  require_root; require_docker; state_load
+  [[ "${ROLE:-}" == "server" ]] || die "'port' commands are only valid for the server role."
+  (( $# )) || die "Usage: $APP_NAME port add <port> [port ...]"
+
+  local -a current=() new_ports=()
+  [[ -n "${EXTRA_PORTS:-}" ]] && read -r -a current <<<"$EXTRA_PORTS"
+
+  local p
+  for p in "$@"; do
+    valid_port "$p" || die "Invalid port: $p"
+    if printf '%s\n' "${current[@]}" 2>/dev/null | grep -qx "$p"; then
+      log_info "Port $p is already exposed — skipping."
+    else
+      new_ports+=("$p")
+    fi
+  done
+
+  if (( ${#new_ports[@]} == 0 )); then
+    log_info "No new ports to add."
+    return 0
+  fi
+
+  local merged
+  merged="$(printf '%s ' "${current[@]}" "${new_ports[@]}" | xargs)"
+  state_set EXTRA_PORTS "$merged"
+  log_ok "Extra ports updated: $merged"
+
+  recreate_container_for_role server
+  log_ok "Server container recreated with new port mappings."
+}
+
+port_remove() {
+  require_root; require_docker; state_load
+  [[ "${ROLE:-}" == "server" ]] || die "'port' commands are only valid for the server role."
+  (( $# )) || die "Usage: $APP_NAME port remove <port> [port ...]"
+
+  local -a current=()
+  [[ -n "${EXTRA_PORTS:-}" ]] && read -r -a current <<<"$EXTRA_PORTS"
+
+  if (( ${#current[@]} == 0 )); then
+    log_info "No extra ports configured — nothing to remove."
+    return 0
+  fi
+
+  local p
+  for p in "$@"; do
+    valid_port "$p" || die "Invalid port: $p"
+  done
+
+  local -a remaining=()
+  local port_to_check found
+  for port_to_check in "${current[@]}"; do
+    found=0
+    for p in "$@"; do
+      [[ "$port_to_check" == "$p" ]] && { found=1; break; }
+    done
+    if (( found )); then
+      log_info "Removing port $port_to_check"
+    else
+      remaining+=("$port_to_check")
+    fi
+  done
+
+  local merged
+  merged="$(printf '%s ' "${remaining[@]}" 2>/dev/null | xargs)"
+  state_set EXTRA_PORTS "$merged"
+
+  if [[ -n "$merged" ]]; then
+    log_ok "Extra ports updated: $merged"
+  else
+    log_ok "All extra ports removed."
+  fi
+
+  recreate_container_for_role server
+  log_ok "Server container recreated with updated port mappings."
+}
+
+port_list() {
+  state_load
+  [[ "${ROLE:-}" == "server" ]] || die "'port' commands are only valid for the server role."
+
+  echo "Bind port      : ${BIND_PORT:-<not set>} (always exposed)"
+  [[ -n "${DASHBOARD_PORT:-}" ]] && echo "Dashboard port : $DASHBOARD_PORT (always exposed)"
+
+  if [[ -n "${EXTRA_PORTS:-}" ]]; then
+    echo "Extra ports    : $EXTRA_PORTS"
+  else
+    echo "Extra ports    : <none>"
+  fi
+}
+
+# ===========================================================================
+# 9. CLI dispatcher
+# ===========================================================================
+
+usage() {
+  cat <<EOF
+$APP_NAME $APP_VERSION — manage frp (frps/frpc) in Docker
+
+Usage:
+  $APP_NAME <command>
+
+Lifecycle:
+  install      Prepare $APP_HOME, ensure Docker is installed, register CLI.
+  setup        Interactive wizard: configure as frp server or client.
+  update       Re-pull the image (optionally a new version) and recreate.
+  uninstall    Remove containers, CLI and (with confirmation) data.
+
+Service:
+  start        Create/start the configured container.
+  stop         Stop the container (config and data are kept).
+  restart      Stop and start the container.
+  status       Show container status.
+  logs         Follow container logs (Ctrl-C to stop).
+  config       Print the active frp config file.
+
+Port management (server only):
+  port add <port> [...]    Expose additional tunnel ports and restart.
+  port remove <port> [...]  Stop exposing tunnel ports and restart.
+  port list                 Show currently exposed extra ports.
+
+Misc:
+  version      Show $APP_NAME and Docker versions.
+  help         Show this help.
+
+Paths:
+  data dir   : $DATA_DIR
+  state file : $STATE_FILE
+  log dir    : $LOG_DIR
+EOF
+}
+
+main() {
+  local cmd="${1:-help}"
+  shift || true
+  case "$cmd" in
+    install)         cmd_install "$@" ;;
+    setup)           cmd_setup "$@" ;;
+    update)          cmd_update "$@" ;;
+    uninstall)       cmd_uninstall "$@" ;;
+    start)           cmd_start "$@" ;;
+    stop)            cmd_stop "$@" ;;
+    restart)         cmd_restart "$@" ;;
+    status)          cmd_status "$@" ;;
+    logs)            cmd_logs "$@" ;;
+    config)          cmd_config "$@" ;;
+    port)            cmd_port "$@" ;;
+    version|-V|--version)
+      echo "$APP_NAME $APP_VERSION"
+      command -v docker >/dev/null 2>&1 && docker --version || echo "docker: not installed"
+      ;;
+    help|-h|--help)  usage ;;
+    *)
+      log_error "Unknown command: $cmd"
+      usage
+      exit 2
+      ;;
+  esac
+}
+
+main "$@"
